@@ -258,7 +258,10 @@ private fun SettingsScreen() {
         }
 
         Text(stringResource(R.string.section_direction), style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             listOf(
                 Direction.AUTO to R.string.direction_auto,
                 Direction.FA_TO_EN to R.string.direction_fa_en,
