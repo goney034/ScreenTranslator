@@ -25,7 +25,7 @@
     <string name="direction_fa_en">فارسی ← انگلیسی</string>
     <string name="direction_en_fa">انگلیسی ← فارسی</string>
     <string name="section_start">حباب</string>
-    <string name="start_hint">اجازهٔ «نمایش روی سایر برنامه‌ها» را بده و ضبط صفحه را تأیید کن. برای ترجمه روی حباب بزن و برای پاک کردن دوباره بزن.</string>
+    <string name="start_hint">اجازهٔ «نمایش روی سایر برنامه‌ها» را بده و ضبط صفحه را تأیید کن. برای ترجمه روی حباب بزن و برای پاک کردن دوباره بزن. برای ترجمهٔ زندهٔ یوتیوب حباب را نگه دار (CC انگلیسی روشن و اشتراک «کل صفحه»).</string>
     <string name="start_bubble">شروع حباب</string>
     <string name="stop_bubble">توقف حباب</string>
     <string name="privacy">عکس صفحه فقط با کلید خودت برای همان سرویسی که انتخاب کرده‌ای ارسال می‌شود.</string>
@@ -39,4 +39,5 @@
     <string name="error_no_frame">ضبط صفحه ناموفق بود، دوباره امتحان کن</string>
     <string name="nothing_to_translate">متنی برای ترجمه پیدا نشد</string>
     <string name="error_generic">خطا: %1$s</string>
+    <string name="live_waiting">منتظر زیرنویس یوتیوب… (دکمهٔ CC را روشن کن)</string>
 </resources>

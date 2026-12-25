@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -26,6 +27,7 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -33,6 +35,11 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.IntentCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
@@ -42,7 +49,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /**
@@ -76,6 +85,9 @@ class OverlayService : Service() {
     private var overlay: FrameLayout? = null
     private var job: Job? = null
     private var screen = Point(0, 0)
+    private var liveJob: Job? = null
+    private var subtitle: TextView? = null
+    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -152,8 +164,7 @@ class OverlayService : Service() {
         return point
     }
 
-    private fun startCapture(mp: MediaProjection) {
-        screen = realSize()
+    private fun newReader(): ImageReader {
         val imageReader = ImageReader.newInstance(screen.x, screen.y, PixelFormat.RGBA_8888, 3)
         imageReader.setOnImageAvailableListener({ r ->
             val image = try { r.acquireLatestImage() } catch (e: Exception) { null }
@@ -164,6 +175,12 @@ class OverlayService : Service() {
                 }
             }
         }, handler)
+        return imageReader
+    }
+
+    private fun startCapture(mp: MediaProjection) {
+        screen = realSize()
+        val imageReader = newReader()
         reader = imageReader
         display = mp.createVirtualDisplay(
             "screen-bubble", screen.x, screen.y, resources.displayMetrics.densityDpi,
@@ -202,6 +219,11 @@ class OverlayService : Service() {
             private var touchX = 0f
             private var touchY = 0f
             private var moved = false
+            private var longPressed = false
+            private val longPress = Runnable {
+                longPressed = true
+                startLive()
+            }
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
                 when (event.action) {
@@ -209,18 +231,25 @@ class OverlayService : Service() {
                         startX = params.x; startY = params.y
                         touchX = event.rawX; touchY = event.rawY
                         moved = false
+                        longPressed = false
+                        handler.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = event.rawX - touchX
                         val dy = event.rawY - touchY
                         if (moved || dx * dx + dy * dy > dp(10) * dp(10)) {
                             moved = true
+                            handler.removeCallbacks(longPress)
                             params.x = (startX + dx).roundToInt()
                             params.y = (startY + dy).roundToInt()
                             runCatching { wm.updateViewLayout(v, params) }
                         }
                     }
-                    MotionEvent.ACTION_UP -> if (!moved) onBubbleTap()
+                    MotionEvent.ACTION_UP -> {
+                        handler.removeCallbacks(longPress)
+                        if (!moved && !longPressed) onBubbleTap()
+                    }
+                    MotionEvent.ACTION_CANCEL -> handler.removeCallbacks(longPress)
                 }
                 return true
             }
@@ -235,6 +264,10 @@ class OverlayService : Service() {
     }
 
     private fun onBubbleTap() {
+        if (liveJob != null) {
+            stopLive()
+            return
+        }
         if (job?.isActive == true) return
         if (overlay != null) {
             hideOverlay()
@@ -277,6 +310,7 @@ class OverlayService : Service() {
         val image = synchronized(lock) { latest } ?: return null
         return try {
             val plane = image.planes[0]
+            plane.buffer.rewind() // a still screen hands us the same image again
             val rowPixels = plane.rowStride / plane.pixelStride
             val wide = Bitmap.createBitmap(rowPixels, image.height, Bitmap.Config.ARGB_8888)
             wide.copyPixelsFromBuffer(plane.buffer)
@@ -284,6 +318,114 @@ class OverlayService : Service() {
         } catch (e: Exception) {
             null
         }
+    }
+
+    private fun startLive() {
+        if (job?.isActive == true || liveJob != null) return
+        val prefs = Prefs(this)
+        val cfg = prefs.config()
+        if (cfg.apiKey.isEmpty() || cfg.model.isEmpty()) {
+            toast(getString(R.string.error_no_key))
+            return
+        }
+        hideOverlay()
+        showSubtitle(getString(R.string.live_waiting))
+        setBubbleLabel(getString(R.string.bubble_clear))
+        liveJob = scope.launch {
+            var previous = ""
+            var previousFa = ""
+            var failures = 0
+            while (true) {
+                delay(700)
+                try {
+                    val current = readCaption()
+                    if (!isNewCaption(previous, current)) continue
+                    val persian = client.complete(cfg, captionPrompt(previous, previousFa, current)).trim()
+                    previous = current
+                    if (persian.isNotEmpty()) {
+                        previousFa = persian
+                        subtitle?.text = persian
+                    }
+                    failures = 0
+                    delay(800) // caps API calls at roughly 40 a minute
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val detail = if (e is LlmException) "HTTP ${e.code}: ${e.message}" else e.javaClass.simpleName
+                    if (++failures >= 3) {
+                        toast(getString(R.string.error_generic, detail))
+                        stopLive()
+                    } else {
+                        delay(3000)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopLive() {
+        liveJob?.cancel()
+        liveJob = null
+        subtitle?.let { runCatching { wm.removeView(it) } }
+        subtitle = null
+        setBubbleLabel(getString(R.string.bubble_label))
+    }
+
+    private suspend fun readCaption(): String {
+        val full = grabFrame() ?: return ""
+        val (top, bottom) = captionBand(full.width, full.height, resources.displayMetrics.density)
+        val band = Bitmap.createBitmap(full, 0, top, full.width, bottom - top)
+        return suspendCancellableCoroutine { cont ->
+            recognizer.process(InputImage.fromBitmap(band, 0))
+                .addOnSuccessListener { text ->
+                    val lines = text.textBlocks.flatMap { it.lines }.sortedBy { it.boundingBox?.top ?: 0 }
+                    cont.resume(cleanCaption(lines.map { it.text }))
+                }
+                .addOnFailureListener { cont.resumeWithException(it) }
+        }
+    }
+
+    /** The Persian bar lives outside the caption band so it is never read back. */
+    private fun subtitleParams(): WindowManager.LayoutParams = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP
+        y = if (screen.x > screen.y) dp(8) else captionBand(screen.x, screen.y, resources.displayMetrics.density).second + dp(8)
+        alpha = 0.8f // Android 12+ blocks touches through more opaque overlays
+    }
+
+    private fun showSubtitle(text: String) {
+        val view = translationView(text, small = false).apply {
+            gravity = Gravity.CENTER
+            textSize = 18f
+            maxLines = 3
+        }
+        wm.addView(view, subtitleParams())
+        subtitle = view
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val virtual = display ?: return
+        val size = realSize()
+        if (size == screen) return
+        hideOverlay()
+        screen = size
+        val old = reader
+        val next = newReader()
+        reader = next
+        virtual.resize(size.x, size.y, resources.displayMetrics.densityDpi)
+        virtual.surface = next.surface
+        synchronized(lock) {
+            latest?.close()
+            latest = null
+        }
+        old?.setOnImageAvailableListener(null, null)
+        old?.close()
+        subtitle?.let { runCatching { wm.updateViewLayout(it, subtitleParams()) } }
     }
 
     private fun encode(bitmap: Bitmap): ByteArray {
@@ -385,6 +527,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         job?.cancel()
+        stopLive()
         scope.cancel()
         hideOverlay()
         bubble?.let { runCatching { wm.removeView(it) } }

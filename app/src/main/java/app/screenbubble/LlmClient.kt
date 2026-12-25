@@ -95,6 +95,15 @@ class LlmClient(
             parseBlocks(reply)
         }
 
+    /** Text-only request, used by the live subtitle mode. */
+    suspend fun complete(cfg: ProviderConfig, prompt: String): String = withContext(Dispatchers.IO) {
+        when (cfg.provider) {
+            Provider.OPENAI, Provider.CUSTOM -> openAiChat(cfg, cfg.model, prompt, null, maxTokens = null)
+            Provider.GEMINI -> geminiGenerate(cfg, cfg.model, prompt, null, maxTokens = null, json = false)
+            Provider.CLAUDE -> claudeMessage(cfg, cfg.model, prompt, null, maxTokens = 300)
+        }
+    }
+
     /** Lists every model the endpoint exposes. */
     suspend fun listModels(cfg: ProviderConfig): List<String> = withContext(Dispatchers.IO) {
         val request = when (cfg.provider) {
